@@ -22,4 +22,4 @@
 ```bash
 docker compose up --build -d
 ```
-**Kafka UI** — `http://localhost:8080` (кластер `lab-cluster`) →  **Topic1** / **Topic2**
+**Kafka UI** — `http://localhost:8080` (кластер `lab-cluster`) →  **Topics**
