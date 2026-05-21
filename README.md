@@ -1,7 +1,7 @@
 # exercise-4-running-computation-with-kafka-stream
 
 ## Завдання:
-1. Створити python або java проєкт.
+1. Створити проєкт.
 
 2. До проєкту додати залежності для роботи Kafka Streams. 
 
