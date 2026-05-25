@@ -1,3 +1,7 @@
+# Kafka (лаб. 3–4): Zookeeper, brokers, UI, producer, stream_processor
+# Lakehouse (лаб. 5): MinIO, Polaris, Trino — Trino UI :8080; Kafka UI :18080
+version: '3.8'
+
 services:
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
@@ -7,6 +11,8 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - local-iceberg-lakehouse
 
   kafka1:
     image: confluentinc/cp-kafka:7.5.0
@@ -23,8 +29,8 @@ services:
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     healthcheck:
       test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:29092"]
@@ -32,6 +38,8 @@ services:
       timeout: 10s
       retries: 6
       start_period: 40s
+    networks:
+      - local-iceberg-lakehouse
 
   kafka2:
     image: confluentinc/cp-kafka:7.5.0
@@ -48,8 +56,8 @@ services:
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9093
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     healthcheck:
       test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:29093"]
@@ -57,6 +65,29 @@ services:
       timeout: 10s
       retries: 6
       start_period: 40s
+    networks:
+      - local-iceberg-lakehouse
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+    networks:
+      - local-iceberg-lakehouse
+    command: >
+      bash -c "
+      echo 'Waiting for Kafka brokers...' &&
+      kafka-topics --create --if-not-exists --topic Topic1 --bootstrap-server kafka1:29092 --partitions 2 --replication-factor 2 &&
+      kafka-topics --create --if-not-exists --topic Topic2 --bootstrap-server kafka1:29092 --partitions 2 --replication-factor 2 &&
+      kafka-topics --create --if-not-exists --topic topic-avg-duration --bootstrap-server kafka1:29092 --partitions 2 --replication-factor 2 &&
+      kafka-topics --create --if-not-exists --topic topic-trip-count --bootstrap-server kafka1:29092 --partitions 2 --replication-factor 2 &&
+      kafka-topics --create --if-not-exists --topic topic-popular-start-station --bootstrap-server kafka1:29092 --partitions 2 --replication-factor 2 &&
+      kafka-topics --create --if-not-exists --topic topic-top3-stations --bootstrap-server kafka1:29092 --partitions 2 --replication-factor 2 &&
+      echo 'All topics are ready.'
+      "
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -66,19 +97,19 @@ services:
       kafka2:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "18080:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: lab-cluster
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:29092,kafka2:29093
       DYNAMIC_CONFIG_ENABLED: "true"
+    networks:
+      - local-iceberg-lakehouse
 
   producer:
     build: ./producer
     depends_on:
-      kafka1:
-        condition: service_healthy
-      kafka2:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     volumes:
       - ./Divvy_Trips_2019_Q4.csv:/data/trips.csv:ro
     environment:
@@ -86,15 +117,289 @@ services:
       BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29093
       TOPIC1: Topic1
       TOPIC2: Topic2
-      MAX_ROWS: "${MAX_ROWS:-}"
+      MAX_ROWS: "500"
+    networks:
+      - local-iceberg-lakehouse
 
   stream_processor:
     build: ./stream_processor
     depends_on:
-      kafka1:
-        condition: service_healthy
-      kafka2:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     environment:
       BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29093
       INPUT_TOPIC: Topic2
+    networks:
+      - local-iceberg-lakehouse
+
+  minio:
+    image: minio/minio:latest
+    volumes:
+      - ./minio_data:/data
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: dummy-region
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+      MINIO_DOMAIN: minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: ["server", "/data", "--console-address", ":9001"]
+    networks:
+      local-iceberg-lakehouse:
+        aliases:
+          - warehouse.minio
+          - warehouse
+
+  minio-client:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    volumes:
+      - /tmp:/tmp
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: dummy-region
+    entrypoint: >
+      /bin/sh -c "
+      until (mc alias set minio http://minio:9000 admin password) do echo '...waiting for minio...' && sleep 1; done;
+      mc rm -r --force minio/warehouse;
+      mc mb minio/warehouse;
+      mc anonymous set public minio/warehouse;
+      tail -f /dev/null
+      "
+    networks:
+      - local-iceberg-lakehouse
+
+  polaris:
+    image: apache/polaris:latest
+    platform: linux/amd64
+    ports:
+      - "8181:8181"
+      - "8182:8182"
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: dummy-region
+      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_ENDPOINT_URL_STS: http://minio:9000
+      POLARIS_BOOTSTRAP_CREDENTIALS: default-realm,root,secret
+      polaris.features.DROP_WITH_PURGE_ENABLED: "true"
+      polaris.realm-context.realms: default-realm
+    healthcheck:
+      test: ["CMD", "curl", "http://localhost:8181/healthcheck"]
+      interval: 5s
+      timeout: 10s
+      retries: 5
+    networks:
+      - local-iceberg-lakehouse
+
+  trino:
+    image: trinodb/trino:latest
+    depends_on:
+      polaris:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      - TRINO_JVM_OPTS=-Xmx2G
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog
+    networks:
+      - local-iceberg-lakehouse
+
+networks:
+  local-iceberg-lakehouse:
+    name: local-iceberg-lakehouse
+
+#services:
+#  zookeeper:
+#    image: confluentinc/cp-zookeeper:7.5.0
+#    hostname: zookeeper
+#    ports:
+#      - "2181:2181"
+#    environment:
+#      ZOOKEEPER_CLIENT_PORT: 2181
+#      ZOOKEEPER_TICK_TIME: 2000
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  kafka1:
+#    image: confluentinc/cp-kafka:7.5.0
+#    hostname: kafka1
+#    depends_on:
+#      - zookeeper
+#    ports:
+#      - "9092:9092"
+#    environment:
+#      KAFKA_BROKER_ID: 1
+#      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+#      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+#      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka1:29092,PLAINTEXT_HOST://localhost:9092
+#      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+#      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+#      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+#      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
+#      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+#      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+#    healthcheck:
+#      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:29092"]
+#      interval: 10s
+#      timeout: 10s
+#      retries: 6
+#      start_period: 40s
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  kafka2:
+#    image: confluentinc/cp-kafka:7.5.0
+#    hostname: kafka2
+#    depends_on:
+#      - zookeeper
+#    ports:
+#      - "9093:9093"
+#    environment:
+#      KAFKA_BROKER_ID: 2
+#      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+#      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+#      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:29093,PLAINTEXT_HOST://localhost:9093
+#      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9093
+#      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+#      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+#      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
+#      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+#      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+#    healthcheck:
+#      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:29093"]
+#      interval: 10s
+#      timeout: 10s
+#      retries: 6
+#      start_period: 40s
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  kafka-ui:
+#    image: provectuslabs/kafka-ui:latest
+#    depends_on:
+#      kafka1:
+#        condition: service_healthy
+#      kafka2:
+#        condition: service_healthy
+#    ports:
+#      - "8080:8080"
+#    environment:
+#      KAFKA_CLUSTERS_0_NAME: lab-cluster
+#      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:29092,kafka2:29093
+#      DYNAMIC_CONFIG_ENABLED: "true"
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  producer:
+#    build: ./producer
+#    depends_on:
+#      kafka1:
+#        condition: service_healthy
+#      kafka2:
+#        condition: service_healthy
+#    volumes:
+#      - ./Divvy_Trips_2019_Q4.csv:/data/trips.csv:ro
+#    environment:
+#      CSV_PATH: /data/trips.csv
+#      BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29093
+#      TOPIC1: Topic1
+#      TOPIC2: Topic2
+#      MAX_ROWS: "${MAX_ROWS:-}"
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  stream_processor:
+#    build: ./stream_processor
+#    depends_on:
+#      kafka1:
+#        condition: service_healthy
+#      kafka2:
+#        condition: service_healthy
+#    environment:
+#      BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29093
+#      INPUT_TOPIC: Topic2
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  polaris:
+#    image: apache/polaris:latest
+#    platform: linux/amd64
+#    ports:
+#      - "8181:8181"
+#      - "8182:8182"
+#    environment:
+#      AWS_ACCESS_KEY_ID: admin
+#      AWS_SECRET_ACCESS_KEY: password
+#      AWS_REGION: dummy-region
+#      AWS_ENDPOINT_URL_S3: http://minio:9000
+#      AWS_ENDPOINT_URL_STS: http://minio:9000
+#      POLARIS_BOOTSTRAP_CREDENTIALS: default-realm,root,secret
+#      polaris.features.DROP_WITH_PURGE_ENABLED: "true"
+#      polaris.realm-context.realms: default-realm
+#    healthcheck:
+#      test: ["CMD", "curl", "-f", "http://localhost:8181/healthcheck"]
+#      interval: 10s
+#      timeout: 5s
+#      retries: 5
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  trino:
+#    image: trinodb/trino:latest
+#    ports:
+#      - "8081:8080" # Змінено зовнішній порт на 8081, бо 8080 вже зайнятий Kafka UI
+#    environment:
+#      - TRINO_JVM_OPTS=-Xmx2G
+#    volumes:
+#      - ./trino/catalog:/etc/trino/catalog
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#  minio:
+#    image: minio/minio:latest
+#    volumes:
+#      - ./minio_data:/data
+#    environment:
+#      MINIO_ROOT_USER: admin
+#      MINIO_ROOT_PASSWORD: password
+#      MINIO_DOMAIN: minio
+#    ports:
+#      - "9001:9001"
+#      - "9000:9000"
+#    command: ["server", "/data", "--console-address", ":9001"]
+#    networks:
+#      local-iceberg-lakehouse:
+#        aliases:
+#          - warehouse.minio
+#
+#  minio-client:
+#    image: minio/mc:latest
+#    depends_on:
+#      - minio
+#    volumes:
+#      - /tmp:/tmp
+#    environment:
+#      AWS_ACCESS_KEY_ID: admin
+#      AWS_SECRET_ACCESS_KEY: password
+#      AWS_REGION: dummy-region
+#    entrypoint: >
+#      /bin/sh -c "
+#      until (mc alias set minio http://minio:9000 admin password) do echo '...waiting for minio...' && sleep 1; done;
+#      mc rm -r --force minio/warehouse;
+#      mc mb minio/warehouse;
+#      mc anonymous set public minio/warehouse;
+#      tail -f /dev/null
+#      "
+#    networks:
+#      - local-iceberg-lakehouse
+#
+#networks:
+#  local-iceberg-lakehouse:
+#    name: local-iceberg-lakehouse
